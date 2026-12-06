@@ -1,5 +1,5 @@
 // Model untuk TeleDrive — bentuknya mengikuti JSON dari backend FastAPI
-// di /root/teledrive-backend/main.py (tabel folders / files, drive.db).
+// Bentuknya mengikuti JSON dari backend FastAPI.
 
 class TeleFolder {
   final int id;

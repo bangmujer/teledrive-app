@@ -1,10 +1,11 @@
 // API client untuk backend TeleDrive (FastAPI).
 //
-// PENTING — auth backend ini BUKAN token JSON:
+// PENTING — aturan penanganan cookie sesi:
 //  * POST /login (form) -> cookie `session_token` (httponly, 30 hari).
-//    Cookie itu nilainya sama dengan API_HASH server, jadi JANGAN pernah
-//    di-log / ditampilkan. Client ini hanya menyimpannya di
-//    SharedPreferences dan mengirimkannya kembali sebagai header Cookie.
+//    Cookie sesi TIDAK PERNAH di-log, ditampilkan, atau dimasukkan ke
+//    laporan error. Client ini hanya menyimpannya di secure storage
+//    (iOS Keychain / Android Keystore) dan mengirimkannya kembali
+//    sebagai header Cookie.
 //  * Semua endpoint dashboard mewajibkan cookie itu (check_auth) DAN
 //    Telegram terhubung (_require_tg) — kalau Telegram putus, server
 //    menjawab 503. Kecuali /api/sync-settings dan /api/telegram/status
@@ -18,6 +19,7 @@ import 'dart:io';
 
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../models.dart';
 
@@ -48,28 +50,135 @@ class TeleDriveApi {
   static const String defaultBaseUrl = 'https://teledrive.mjr-dev.my.id';
   static const String _kBaseUrl = 'teledrive_base_url';
   static const String _kCookie = 'teledrive_session_cookie';
+  static const String _kLoggedOut = 'teledrive_logged_out';
+  // Penanda pencabutan sesi (logout tombstone): true berarti sesi sudah
+  // dicabut saat logout. Selama penanda ini aktif, init() tidak boleh
+  // memakai cookie apa pun — termasuk cookie yang gagal dihapus dari
+  // secure storage. Penanda hanya dihapus bila penghapusan terkonfirmasi
+  // (baca-balik null) atau sesi baru berhasil ditulis (login).
 
   String _baseUrl = defaultBaseUrl;
   String? _cookie;
   SharedPreferences? _prefs;
+  final _secureStorage = const FlutterSecureStorage();
 
   String get baseUrl => _baseUrl;
   bool get hasSession => _cookie != null && _cookie!.isNotEmpty;
 
+  static bool _isHttps(String url) {
+    // Tolak mentah karakter whitespace/kontrol di mana pun: Uri.tryParse
+    // Dart meng-percent-encode spasi di host ("%20") sehingga cek pada
+    // uri.host saja tidak pernah melihatnya — cek string mentahnya.
+    if (url.contains(RegExp(r'[\s\x00-\x1F\x7F]'))) return false;
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.scheme != 'https' || uri.host.isEmpty) return false;
+    if (uri.userInfo.isNotEmpty) return false;
+    if (uri.host.contains('%')) return false;
+    return true;
+  }
+
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
     _baseUrl = _prefs!.getString(_kBaseUrl) ?? defaultBaseUrl;
-    _cookie = _prefs!.getString(_kCookie);
+    if (!_isHttps(_baseUrl)) {
+      // Alamat lama yang tersimpan sebelum kebijakan https-only:
+      // jangan pakai http:// — kembali ke alamat default.
+      _baseUrl = defaultBaseUrl;
+      await _prefs!.setString(_kBaseUrl, _baseUrl);
+    }
+    // Periksa penanda logout SEBELUM membaca cookie apa pun.
+    if (_prefs!.getBool(_kLoggedOut) == true) {
+      // Sesi dicabut saat logout: jangan baca, migrasi, atau pakai cookie
+      // apa pun — termasuk salinan legacy. Coba hapus lagi tiap launch
+      // sampai penghapusan terkonfirmasi; bila gagal, tetap tercabut
+      // untuk launch ini dan coba lagi di launch berikut.
+      try {
+        await _prefs!.remove(_kCookie);
+      } catch (_) {
+        // Hapus legacy gagal: sesi tetap tercabut; coba lagi lain kali.
+      }
+      try {
+        await _secureStorage.delete(key: _kCookie);
+        final stillThere = await _secureStorage.read(key: _kCookie);
+        if (stillThere == null) {
+          try {
+            await _prefs!.remove(_kLoggedOut);
+          } catch (_) {
+            // Penanda tak terhapus: sesi tetap tercabut; coba lagi lain kali.
+          }
+        }
+      } catch (_) {
+        // Delete/verifikasi gagal: tetap tercabut untuk launch ini.
+      }
+      _cookie = null;
+      return;
+    }
+    final legacyCookie = _prefs!.getString(_kCookie);
+    try {
+      _cookie = await _secureStorage.read(key: _kCookie);
+      if (_cookie == null && legacyCookie != null && legacyCookie.isNotEmpty) {
+        // Migrasi sekali jalan: cookie lama dipindah ke secure storage.
+        _cookie = legacyCookie;
+        await _secureStorage.write(key: _kCookie, value: legacyCookie);
+      }
+      if (legacyCookie != null) {
+        // Hapus salinan plaintext lama — cookie kini hanya di secure storage.
+        await _prefs!.remove(_kCookie);
+      }
+    } catch (_) {
+      // Secure storage gagal (terkunci/rusak): jangan crash dan jangan
+      // hapus cookie lama — pakai salinan lama untuk sesi ini, dan coba
+      // migrasi lagi saat launch berikutnya.
+      _cookie ??= legacyCookie;
+    }
   }
 
   Future<void> setBaseUrl(String url) async {
-    _baseUrl = url.trim().replaceAll(RegExp(r'/+$'), '');
+    final cleaned = url.trim().replaceAll(RegExp(r'/+$'), '');
+    if (!_isHttps(cleaned)) {
+      // Tolak http:// polos dan alamat tanpa skema: kredensial dan cookie
+      // sesi tidak boleh dikirim lewat koneksi tanpa enkripsi.
+      throw AuthException(
+          'Alamat server harus memakai https:// (http:// ditolak).');
+    }
+    _baseUrl = cleaned;
     await _prefs?.setString(_kBaseUrl, _baseUrl);
   }
 
   Future<void> clearSession() async {
     _cookie = null;
-    await _prefs?.remove(_kCookie);
+    try {
+      // Simpan penanda pencabutan SEBELUM mencoba hapus: bila delete
+      // gagal, penanda inilah yang mencegah cookie lama bangkit saat
+      // restart. Bila penyimpanan penanda gagal, pencabutan tidak
+      // persisten (lihat SECURITY.md) — logout tetap harus selesai.
+      await _prefs?.setBool(_kLoggedOut, true);
+    } catch (_) {}
+    try {
+      await _secureStorage.delete(key: _kCookie);
+      // Verifikasi dengan baca-balik: hanya bila kunci benar-benar
+      // hilang penanda boleh dihapus. Bila baca-balik gagal (throw) atau
+      // cookie masih ada, penanda tetap — sesi tidak bangkit saat restart.
+      final stillThere = await _secureStorage.read(key: _kCookie);
+      if (stillThere == null) {
+        try {
+          await _prefs?.remove(_kLoggedOut);
+        } catch (_) {
+          // Penanda tak terhapus: sesi tetap tercabut; init() akan
+          // mencoba hapus lagi di launch berikut.
+        }
+      }
+    } catch (_) {
+      // Delete/verifikasi gagal: penanda tetap — sesi tidak bangkit
+      // saat restart; penghapusan dicoba lagi di launch berikut.
+    } finally {
+      try {
+        // Hapus juga salinan lama bila migrasi belum sempat berjalan.
+        await _prefs?.remove(_kCookie);
+      } catch (_) {
+        // Hapus legacy gagal: bukan alasan menggagalkan logout.
+      }
+    }
   }
 
   Map<String, String> _headers({bool json = false}) {
@@ -138,7 +247,23 @@ class TeleDriveApi {
     final cookie = _extractCookie(res);
     if (cookie.isNotEmpty) {
       _cookie = cookie;
-      await _prefs?.setString(_kCookie, cookie);
+      try {
+        await _secureStorage.write(key: _kCookie, value: cookie);
+      } catch (_) {
+        // Gagal menyimpan: sesi tetap berlaku untuk launch ini (cookie
+        // sudah di memori); login ulang diperlukan setelah restart.
+        // Penanda logout (bila ada) SENGAJA tidak dihapus — cookie lama
+        // di secure storage tidak boleh bangkit di launch berikut.
+        return;
+      }
+      // Write baru sukses: sesi baru boleh membersihkan penanda logout.
+      try {
+        await _prefs?.remove(_kLoggedOut);
+      } catch (_) {
+        // Penanda tak terhapus: launch berikut akan menganggap sesi ini
+        // tercabut dan menghapus cookie baru (fail-closed — user login
+        // lagi; sesi lama tidak mungkin bangkit).
+      }
       return;
     }
     throw AuthException('Username atau password salah.');
